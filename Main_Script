@@ -1,1 +1,779 @@
+global string $gUvPipe_PsExe   = "C:/Program Files/PS CC 2019/Adobe Photoshop CC 2019/Photoshop.exe";//should be substituted by your own PS application's intact file path.
+global string $gDNC_sourceField;
+global string $gDNC_targetField;
+global string $gDNC_graphNodes[];
+global string $gDNC_hsPanel;
 
+
+global proc string DNC_removeShaderSuffix(string $inputName)
+{
+    string $suffix = "_shader";
+
+    int $nameLen = size($inputName);
+    int $suffixLen = size($suffix);
+
+    // 名称长度不足，直接返回
+    if ($nameLen < $suffixLen)
+        return $inputName;
+
+    // 提取末尾字符串
+    string $tail = `substring $inputName ($nameLen - $suffixLen + 1) $nameLen`;
+
+    // 判断是否匹配后缀
+    if ($tail == $suffix)
+    {
+        int $baseLen = $nameLen - $suffixLen;
+
+        if ($baseLen == 0)
+            return "";
+
+        return `substring $inputName 1 $baseLen`;
+    }
+
+    return $inputName;
+}
+//==================================================
+// 1. Hypershade 图表重建
+//==================================================
+
+global proc DNC_buildGraph()
+{
+    global string $gDNC_graphNodes[];
+    global string $gDNC_hsPanel;
+
+    if (size($gDNC_graphNodes) == 0)
+        return;
+
+    select -r $gDNC_graphNodes;
+
+    hyperShadePanelGraphCommand(
+        $gDNC_hsPanel,
+        "clearGraph"
+    );
+
+    hyperShadePanelGraphCommand(
+        $gDNC_hsPanel,
+        "addSelected"
+    );
+}
+
+global proc assignShaderByObjectName(string $obj)
+{
+    string $shader = ($obj + "_shader");
+    string $sgs[];
+
+    // 检查对象
+    if (!`objExists $obj`)
+    {
+        error ("对象不存在: " + $obj);
+    }
+
+    // 检查 Shader
+    if (!`objExists $shader`)
+    {
+        error ("Shader不存在: " + $shader);
+    }
+
+    // 获取 Shader 对应的 Shading Group
+    $sgs = `listConnections -s false -d true -type "shadingEngine" $shader`;
+
+    if (size($sgs) == 0)
+    {
+        error ("Shader没有连接Shading Group: " + $shader);
+    }
+
+    // 赋予材质
+    sets -e -forceElement $sgs[0] $obj;
+
+    print ("材质赋予成功: " + $obj + " <- " + $shader + "\n");
+}
+
+// 调用
+
+global proc uvPaintApplyLatest(string $objName, string $latestPsd) {
+    if (!`objExists $objName`) {
+        warning ("[UV-AutoWatch] 场景中已不存在对象: " + $objName + "\n");
+        return;
+    }
+
+    // 1. 查找对象的着色网络与 file 节点
+    string $shapes[] = `listRelatives -shapes -noIntermediate -fullPath $objName`;
+    if (size($shapes) == 0) return;
+
+    string $sgs[] = `listConnections -type "shadingEngine" $shapes[0]`;
+    if (size($sgs) == 0) {
+        warning ("[UV-AutoWatch] 对象 " + $objName + " 未赋予任何材质着色组！\n");
+        return;
+    }
+
+    string $history[] = `listHistory -pruneDagObjects true $sgs[0]`;
+    string $fileNodes[] = `ls -type "file" $history`;
+    string $targetFileNode = "";
+
+    if (size($fileNodes) > 0) {
+        $targetFileNode = $fileNodes[0];
+    } else {
+        // 若当前材质球还没有 file 节点，自动创建并连入 baseColor / color
+        string $shaders[] = `listConnections ($sgs[0] + ".surfaceShader")`;
+        if (size($shaders) == 0) $shaders = `listConnections ($sgs[0] + ".aiSurfaceShader")`;
+        
+        $targetFileNode = `shadingNode -asTexture -isColorManaged file -name ($objName + "_mapFile")`;
+        string $p2d = `shadingNode -asUtility place2dTexture`;
+        connectAttr -f ($p2d + ".outUV") ($targetFileNode + ".uvCoord");
+        connectAttr -f ($p2d + ".outUvFilterSize") ($targetFileNode + ".uvFilterSize");
+
+        if (`attributeExists "baseColor" $shaders[0]`) {
+            connectAttr -f ($targetFileNode + ".outColor") ($shaders[0] + ".baseColor");
+        } else if (`attributeExists "color" $shaders[0]`) {
+            connectAttr -f ($targetFileNode + ".outColor") ($shaders[0] + ".color");
+        }
+    }
+
+    // 2. 更新最新 PSD 贴图路径并强制刷新纹理缓存
+    setAttr -type "string" ($targetFileNode + ".fileTextureName") $latestPsd;
+    if (`exists AEfileTextureReloadCmd`) {
+        AEfileTextureReloadCmd ($targetFileNode + ".fileTextureName");
+    } else {
+        dgdirty $targetFileNode;
+    }
+    print (" [UV-AutoWatch] 已自动挂载最新贴图: " + $latestPsd + " → 节点: " + $targetFileNode + "\n");
+
+    // 3. 【新增】将该对象以外的其他可见模型对象放入显示层并隐藏（保留灯光与相机）
+    string $layerName = "uvPaint_HideOthers_Layer";
+    if (!`objExists $layerName`) {
+        createDisplayLayer -name $layerName -empty;
+    }
+
+    string $targetLong[] = `ls -long $objName`;
+    string $targetDesc[] = `listRelatives -allDescendents -fullPath $targetLong[0]`;
+    // 获取当前所有可见的几何体形状节点
+    string $visGeoShapes[] = `ls -visible -long -noIntermediate -type "mesh" -type "nurbsSurface" -type "subdiv"`;
+    string $otherObjs[] = {};
+
+    for ($geo in $visGeoShapes) {
+        string $parents[] = `listRelatives -parent -fullPath $geo`;
+        if (size($parents) > 0) {
+            string $xform = $parents[0];
+            // 排除目标对象自身及其子层级
+            if ($xform != $targetLong[0] && !stringArrayContains($xform, $targetDesc) && !stringArrayContains($xform, $otherObjs)) {
+                $otherObjs[size($otherObjs)] = $xform;
+            }
+        }
+    }
+
+    if (size($otherObjs) > 0) {
+        editDisplayLayerMembers -noRecurse $layerName $otherObjs;
+    }
+    setAttr ($layerName + ".visibility") 0;
+    print (" [UV-AutoWatch] 已将其余可见对象归入显示层 [" + $layerName + "] 并隐藏。\n");
+
+    // 4. 打开 Arnold RenderView 并将其置顶到最上层显示
+    if (!`pluginInfo -q -loaded "mtoa"`) {
+        loadPlugin "mtoa";
+    }
+    eval("arnoldRenderView -opt \"Run IPR\" \"on\"");
+
+    python("try:\n" +
+           "    from PySide2 import QtWidgets, QtCore\n" +
+           "except ImportError:\n" +
+           "    from PySide6 import QtWidgets, QtCore\n" +
+           "for w in QtWidgets.QApplication.topLevelWidgets():\n" +
+           "    if 'Arnold RenderView' in w.windowTitle():\n" +
+           "        w.showNormal()\n" +
+           "        w.setWindowFlags(w.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)\n" +
+           "        w.show()\n" +
+           "        w.raise_()\n" +
+           "        w.activateWindow()\n");
+}
+
+// =========================================================================
+// 3. 启动后台 sourceimages 文件夹监听器（修复版：精确匹配 _map*.psd 并正确处理版本号排序）
+// =========================================================================
+global proc uvPaintStartWatcher(string $objName, string $watchDir) {
+    $watchDir = `substituteAllString $watchDir "\\" "/"`;
+
+    python(
+        "import os, glob, re, time\n" +
+        "import maya.mel as mel\n" +
+        "try:\n" +
+        "    from PySide2 import QtCore\n" +
+        "except ImportError:\n" +
+        "    from PySide6 import QtCore\n\n" +
+        "class _MayaUvFolderWatcher(QtCore.QObject):\n" +
+        "    def __init__(self, obj_name, folder):\n" +
+        "        super(_MayaUvFolderWatcher, self).__init__()\n" +
+        "        self.obj_name = obj_name\n" +
+        "        self.folder = folder\n" +
+        "        self.last_state = self._get_latest_psd_state()\n" +
+        "        self.timer = QtCore.QTimer(self)\n" +
+        "        self.timer.timeout.connect(self._check_folder)\n" +
+        "        self.timer.start(800)\n\n" +
+        "    def _get_latest_psd_state(self):\n" +
+        "        # 严格匹配 对象名_map*.psd\n" +
+        "        pattern = os.path.join(self.folder, self.obj_name + '_map*.psd')\n" +
+        "        files = [f for f in glob.glob(pattern) if os.path.isfile(f)]\n" +
+        "        if not files:\n" +
+        "            return (None, 0.0)\n" +
+        "        \n" +
+        "        # 按照文件名中的数字版本号或最后修改时间进行精准排序\n" +
+        "        def parse_version(path):\n" +
+        "            filename = os.path.basename(path)\n" +
+        "            # 提取 _map 后面跟的数字，如果没有数字则视为 0\n" +
+        "            match = re.search(r'_map(\d*)\.psd$', filename, re.IGNORECASE)\n" +
+        "            if match and match.group(1):\n" +
+        "                return int(match.group(1))\n" +
+        "            return 0\n" +
+        "        \n" +
+        "        # 优先按版本号数字排序，若版本号相同则按文件修改时间(mtime)排序\n" +
+        "        files.sort(key=lambda x: (parse_version(x), os.path.getmtime(x)))\n" +
+        "        \n" +
+        "        latest = files[-1].replace('\\\\', '/')\n" +
+        "        try:\n" +
+        "            mtime = os.path.getmtime(latest)\n" +
+        "            return (latest, mtime)\n" +
+        "        except OSError:\n" +
+        "            return (None, 0.0)\n\n" +
+        "    def _is_file_ready(self, filepath, mtime):\n" +
+        "        if (time.time() - mtime) < 0.6:\n" +
+        "            return False\n" +
+        "        try:\n" +
+        "            with open(filepath, 'rb') as f:\n" +
+        "                f.read(16)\n" +
+        "            return True\n" +
+        "        except IOError:\n" +
+        "            return False\n\n" +
+        "    def _check_folder(self):\n" +
+        "        latest, mtime = self._get_latest_psd_state()\n" +
+        "        if latest and (latest, mtime) != self.last_state:\n" +
+        "            if self._is_file_ready(latest, mtime):\n" +
+        "                self.last_state = (latest, mtime)\n" +
+        "                mel.eval('uvPaintApplyLatest(\"' + self.obj_name + '\", \"' + latest + '\")')\n\n" +
+        "    def stop(self):\n" +
+        "        self.timer.stop()\n\n" +
+        "if '_g_maya_uv_watcher' in globals() and _g_maya_uv_watcher is not None:\n" +
+        "    _g_maya_uv_watcher.stop()\n" +
+        "_g_maya_uv_watcher = _MayaUvFolderWatcher('" + $objName + "', '" + $watchDir + "')\n"
+    );
+    print (" [UV-AutoWatch] 正在后台监听目录: " + $watchDir + " (匹配规则: " + $objName + "_map*.psd)\n");
+}
+
+// 停止后台监听并可选恢复显示层
+global proc uvPaintStopWatch() {
+    python("if '_g_maya_uv_watcher' in globals() and _g_maya_uv_watcher is not None:\n" +
+           "    _g_maya_uv_watcher.stop()\n" +
+           "    _g_maya_uv_watcher = None\n");
+    print (" [UV-AutoWatch] 已停止文件夹监听。\n");
+}
+
+// =========================================================================
+// 4. 【唯一入口函数】输入对象名 -> 导出 _uv.tga -> 开启监听 -> 唤起 PS 抠黑底
+// =========================================================================
+// =========================================================================
+// 4. 【唯一入口函数（修复版）】输入对象名 -> 导出 _uv.tga -> 开启监听 -> 唤起 PS 抠黑底
+// =========================================================================
+global proc uvPaintStart(string $objName) {
+    string $gUvPipe_SaveDir = `workspace -q -rd` + "sourceimages";
+    global string $gUvPipe_PsExe;
+
+    if (!`objExists $objName`) {
+        error ("[UV-Paint] 场景中不存在对象: " + $objName);
+    }
+
+    assignShaderByObjectName($objName);
+
+    string $saveDir = `substituteAllString $gUvPipe_SaveDir "\\" "/"`;
+    if (!`filetest -d $saveDir`) {
+        sysFile -makeDir $saveDir;
+    }
+
+    // 1. 确保处于 Object 模式并获取有效 Mesh 形状节点（防止组件模式或组节点导致快照空白）
+    selectMode -object;
+    string $shapes[] = `listRelatives -allDescendents -noIntermediate -fullPath -type "mesh" $objName`;
+    if (size($shapes) == 0) {
+        error ("[UV-Paint] 对象 " + $objName + " 下没有找到任何多边形网格(mesh)！");
+    }
+
+    // 2. 自动检测 UV 边界（防止 UV 不在 0~1 默认象限导致导出的 TGA 全黑）
+    float $uvBox[] = `polyEvaluate -boundingBox2d $shapes[0]`;
+    if (size($uvBox) < 4 || ($uvBox[0] == 0.0 && $uvBox[1] == 0.0 && $uvBox[2] == 0.0 && $uvBox[3] == 0.0)) {
+        warning ("[UV-Paint] 对象 " + $objName + " 当前激活的 UV Set 中没有任何有效 UV 数据！");
+    }
+
+    int $uMin = 0, $uMax = 1, $vMin = 0, $vMax = 1;
+    if (size($uvBox) >= 4) {
+        if ($uvBox[1] <= 0.0 || $uvBox[0] >= 1.0 || $uvBox[3] <= 0.0 || $uvBox[2] >= 1.0) {
+            $uMin = `floor $uvBox[0]`;
+            $uMax = `ceil $uvBox[1]`;
+            $vMin = `floor $uvBox[2]`;
+            $vMax = `ceil $uvBox[3]`;
+            if ($uMin == $uMax) $uMax = $uMin + 1;
+            if ($vMin == $vMax) $vMax = $vMin + 1;
+            warning ("[UV-Paint] 检测到 UV 位于非默认象限，已自动切换截取范围至 U[" + $uMin + "," + $uMax + "] V[" + $vMin + "," + $vMax + "]");
+        }
+    }
+
+    // 3. 选中 Mesh 导出黑底纯绿线（0, 255, 0）的 TGA 格式 UV 快照
+    // 注：去掉了 -antiAliased，避免低分辨率下 1 像素绿线变暗发虚
+    string $tgaPath = $saveDir + "/" + $objName + "_uv.tga";
+    select -r $objName;
+    uvSnapshot -overwrite
+               -fileFormat "tga"
+               -name $tgaPath
+               -xResolution 512
+               -yResolution 512
+               -uMin $uMin -uMax $uMax
+               -vMin $vMin -vMax $vMax
+               -redColor 0 -greenColor 255 -blueColor 0;
+    select -r $objName;
+    print ("[UV-Paint] 已保存 UV 快照至: " + $tgaPath + "\n");
+
+    // 4. 启动后台 sourceimages 文件夹监听（检测 对象名_map+版本号.psd）
+    uvPaintStartWatcher($objName, $saveDir);
+
+    // 5. 生成 PS 预处理脚本（利用绿色通道精准提取 UV 线框，彻底告别 ClrR 误删问题）
+    string $jsxPath = $saveDir + "/_ps_prep_uv.jsx";
+    int $fileId = `fopen $jsxPath "w"`;
+
+    fprint $fileId "app.displayDialogs = DialogModes.NO;\n";
+    fprint $fileId ("var tgaFile = new File(\"" + $tgaPath + "\");\n");
+    fprint $fileId "var doc = app.open(tgaFile);\n\n";
+
+    fprint $fileId "// 1. 背景层转普通图层并命名\n";
+    fprint $fileId "var uvLayer = doc.backgroundLayer;\n";
+    fprint $fileId "uvLayer.isBackgroundLayer = false;\n";
+    fprint $fileId "uvLayer.name = \"UV_Wireframe\";\n\n";
+
+    fprint $fileId "// 2. 直接载入绿色通道选区提取线框并删除黑底\n";
+    fprint $fileId "try {\n";
+    fprint $fileId "    doc.selection.load(doc.channels[1]);\n";
+    fprint $fileId "    doc.selection.invert();\n";
+    fprint $fileId "    doc.selection.clear();\n";
+    fprint $fileId "    doc.selection.invert();\n";
+    fprint $fileId "    doc.selection.expand(UnitValue(1, \"px\"));\n";
+    fprint $fileId "    var wireColor = new SolidColor();\n";
+    fprint $fileId "    wireColor.rgb.red = 0;\n";
+    fprint $fileId "    wireColor.rgb.green = 255;\n";
+    fprint $fileId "    wireColor.rgb.blue = 0;\n";
+    fprint $fileId "    doc.selection.fill(wireColor);\n";
+    fprint $fileId "    doc.selection.deselect();\n";
+    fprint $fileId "} catch (e) {}\n\n";
+
+    fprint $fileId "// 3. 在 UV_Wireframe 下方新建一个图层用于绘制贴图\n";
+    fprint $fileId "var paintLayer = doc.artLayers.add();\n";
+    fprint $fileId "paintLayer.name = \"Paint_Layer\";\n";
+    fprint $fileId "paintLayer.move(uvLayer, ElementPlacement.PLACEAFTER);\n";
+    fprint $fileId "doc.activeLayer = paintLayer;\n";
+    fclose $fileId;
+
+    // 6. 通过 Windows COM 启动 Photoshop 并执行 JSX
+    if (!`filetest -f $jsxPath`) {
+        error("[UV-Paint] JSX 文件生成失败！");
+    }
+
+    string $jsxWin = `substituteAllString $jsxPath "/" "\\"`;
+    string $vbsPath = $saveDir + "/_run_ps_jsx.vbs";
+    int $vbsId = `fopen $vbsPath "w"`;
+
+    if ($vbsId == 0) {
+        error("[UV-Paint] 无法创建 VBS 启动脚本！");
+    }
+
+    fprint $vbsId "On Error Resume Next\n";
+    fprint $vbsId "Dim appRef\n";
+    fprint $vbsId "Set appRef = CreateObject(\"Photoshop.Application\")\n";
+    fprint $vbsId "If Err.Number <> 0 Then\n";
+    fprint $vbsId "    WScript.Echo \"Photoshop COM Error: \" & Err.Description\n";
+    fprint $vbsId "    WScript.Quit 1\n";
+    fprint $vbsId "End If\n";
+    fprint $vbsId "appRef.Visible = True\n";
+    fprint $vbsId "appRef.BringToFront\n";
+    fprint $vbsId "Err.Clear\n";
+    fprint $vbsId ("Call appRef.DoJavaScriptFile(\"" + $jsxWin + "\", Array(), 1)\n");
+    fprint $vbsId "If Err.Number <> 0 Then\n";
+    fprint $vbsId "    WScript.Echo \"JSX Error: \" & Err.Description\n";
+    fprint $vbsId "    WScript.Quit 2\n";
+    fprint $vbsId "End If\n";
+    fclose $vbsId;
+
+    string $vbsWin = `substituteAllString $vbsPath "/" "\\"`;
+    string $cmd = "cmd.exe /c cscript //nologo \"" + $vbsWin + "\"";
+
+    print("[UV-Paint] 正在通过 COM 启动 Photoshop...\n");
+    system($cmd);
+    print("[UV-Paint] Photoshop JSX 调用完成。\n");
+}
+//==================================================
+// 2. 执行复制
+//==================================================
+
+global proc DNC_execute()
+{
+    global string $gDNC_sourceField;
+    global string $gDNC_targetField;
+    global string $gDNC_graphNodes[];
+    global string $gDNC_hsPanel;
+
+    // 硬编码节点类型
+    string $expectedType = "aiStandardSurface";
+
+    string $sourceNode =
+        `textField -q -text $gDNC_sourceField`;
+
+    string $newAnchorName =
+        `textField -q -text $gDNC_targetField`;
+
+
+    //==================================================
+    // 1. 输入检查
+    //==================================================
+
+    if ($sourceNode == "" || $newAnchorName == "")
+    {
+        warning "请输入两个节点名称！";
+        return;
+    }
+
+    if (!`objExists $sourceNode`)
+    {
+        warning "原始锚定节点不存在！";
+        return;
+    }
+
+    string $actualType = `nodeType $sourceNode`;
+
+    if ($actualType != $expectedType)
+    {
+        warning (
+            "节点类型不匹配！实际类型：" + $actualType
+        );
+        return;
+    }
+
+    if (`objExists $newAnchorName`)
+    {
+        warning "目标节点名称已经存在！";
+        return;
+    }
+    string $myObjName = `DNC_removeShaderSuffix $newAnchorName`;
+
+    //==================================================
+    // 2. 检查下游 Shading Group
+    //==================================================
+
+    string $sourceSGs[] =
+        `listConnections
+            -source false
+            -destination true
+            -type "shadingEngine"
+            $sourceNode`;
+
+    if (size($sourceSGs) != 1)
+    {
+        warning (
+            "原始 aiStandardSurface 必须连接唯一一个 Shading Group！"
+        );
+        return;
+    }
+
+    // 验证 Shading Group 的输入确实来自锚定节点
+    string $sourceSGInputs[] =
+        `listConnections
+            -source true
+            -destination false
+            -type $expectedType
+            $sourceSGs[0]`;
+
+    if (
+        size($sourceSGInputs) != 1 ||
+        $sourceSGInputs[0] != $sourceNode
+    )
+    {
+        warning "Shading Group 与锚定节点连接关系异常！";
+        return;
+    }
+
+
+    //==================================================
+    // 3. 记录复制前的全部节点
+    //==================================================
+
+    string $beforeNodes[] = `ls -dependencyNodes`;
+
+
+    //==================================================
+    // 4. 复制材质及上游着色网络
+    //==================================================
+
+    select -r $sourceNode;
+
+    // 复制选定材质及其全部上游节点
+    hyperShade -duplicate;
+
+
+    //==================================================
+    // 5. 获取复制后新增的节点
+    //==================================================
+
+    string $afterNodes[] = `ls -dependencyNodes`;
+
+    string $newNodes[];
+
+    string $afterNode;
+    string $beforeNode;
+
+    int $found;
+
+    for ($afterNode in $afterNodes)
+    {
+        $found = 0;
+
+        for ($beforeNode in $beforeNodes)
+        {
+            if ($afterNode == $beforeNode)
+            {
+                $found = 1;
+                break;
+            }
+        }
+
+        if (!$found)
+        {
+            $newNodes[size($newNodes)] = $afterNode;
+        }
+    }
+
+    if (size($newNodes) == 0)
+    {
+        warning "没有检测到复制产生的新节点！";
+        return;
+    }
+
+
+    //==================================================
+    // 6. 识别复制后的 aiStandardSurface
+    //==================================================
+
+    string $candidateAnchors[];
+
+    string $node;
+    string $nodeTypeNow;
+
+    for ($node in $newNodes)
+    {
+        if (`objExists $node`)
+        {
+            $nodeTypeNow = `nodeType $node`;
+
+            if ($nodeTypeNow == $expectedType)
+            {
+                $candidateAnchors[
+                    size($candidateAnchors)
+                ] = $node;
+            }
+        }
+    }
+
+    if (size($candidateAnchors) != 1)
+    {
+        warning (
+            "无法唯一识别复制后的锚定节点！数量："
+            + (string)size($candidateAnchors)
+        );
+
+        select -r $newNodes;
+        return;
+    }
+
+    string $cloneAnchor = $candidateAnchors[0];
+
+
+    //==================================================
+    // 7. 创建并连接下游 Shading Group（核心修正）
+    //==================================================
+
+    // 创建独立的渲染着色组 (shadingEngine)，避免连带复制场景模型
+    string $newSG = `sets -renderable true -noSurfaceShader true -empty -name ($newAnchorName + "SG")`;
+
+    // 将复制出的 aiStandardSurface 连接到新 Shading Group 的表面着色器端口
+    connectAttr -force ($cloneAnchor + ".outColor") ($newSG + ".surfaceShader");
+
+    // 如果原 Shading Group 带有置换或体积着色器，且一并在此次上游网络中被复制，可在此验证
+    // 将新生成的 SG 加入新增节点列表，确保后续在 Hypershade 中完整显示
+    $newNodes[size($newNodes)] = $newSG;
+
+    string $cloneSGs[];
+
+    for ($node in $newNodes)
+    {
+        if (`objExists $node`)
+        {
+            if (`nodeType $node` == "shadingEngine")
+            {
+                $cloneSGs[size($cloneSGs)] = $node;
+            }
+        }
+    }
+
+    if (size($cloneSGs) != 1)
+    {
+        warning (
+            "复制后的 Shading Group 数量异常："
+            + (string)size($cloneSGs)
+        );
+
+        select -r $newNodes;
+        return;
+    }
+
+    string $cloneSGInputs[] =
+        `listConnections
+            -source true
+            -destination false
+            -type $expectedType
+            $cloneSGs[0]`;
+
+    if (
+        size($cloneSGInputs) != 1 ||
+        $cloneSGInputs[0] != $cloneAnchor
+    )
+    {
+        warning "复制后的材质与 Shading Group 连接异常！";
+        select -r $newNodes;
+        return;
+    }
+
+
+    //==================================================
+    // 8. 重命名复制后的锚定节点
+    //==================================================
+
+    string $renamedAnchor =
+        `rename $cloneAnchor $newAnchorName`;
+
+    // 更新新增节点数组中的锚定节点名称
+    int $i;
+
+    for ($i = 0; $i < size($newNodes); $i++)
+    {
+        if ($newNodes[$i] == $cloneAnchor)
+        {
+            $newNodes[$i] = $renamedAnchor;
+        }
+    }
+
+
+    //==================================================
+    // 9. 保存本次复制的全部节点
+    //==================================================
+
+    $gDNC_graphNodes = $newNodes;
+
+
+    //==================================================
+    // 10. 打开并获取 Hypershade 面板
+    //==================================================
+
+    HypershadeWindow;
+
+    string $hsPanels[] = `getPanel -scriptType "hyperShadePanel"`;
+
+    if (size($hsPanels) > 0)
+    {
+        $gDNC_hsPanel = $hsPanels[0];
+    }
+    else
+    {
+        $gDNC_hsPanel = `getPanel -withFocus`;
+    }
+
+    if ($gDNC_hsPanel == "")
+    {
+        warning "无法获取 Hypershade 面板！";
+        select -r $newNodes;
+        return;
+    }
+
+
+    //==================================================
+    // 11. 清空图表，只显示复制网络
+    //==================================================
+
+    evalDeferred("DNC_buildGraph();");
+
+
+    //==================================================
+    // 12. 完成
+    //==================================================
+
+    print (
+        "复制完成！锚定节点："
+        + $renamedAnchor
+        + "，着色组："
+        + $newSG
+        + "，新增节点数量："
+        + (string)size($newNodes)
+        + "\n"
+    );
+    uvPaintStart($myObjName);
+
+    deleteUI DNC_window;
+}
+
+
+//==================================================
+// 3. 创建双输入窗口
+//==================================================
+
+global proc DNC_showUI()
+{
+    global string $gDNC_sourceField;
+    global string $gDNC_targetField;
+
+    if (`window -exists DNC_window`)
+        deleteUI DNC_window;
+
+    window
+        -title "Duplicate Node Context"
+        -widthHeight 430 160
+        DNC_window;
+
+    columnLayout
+        -adjustableColumn true
+        -rowSpacing 7;
+
+    text -label "原始锚定节点名称：";
+
+    $gDNC_sourceField =
+        `textField -width 400 -text ""`;
+
+    text -label "复制后锚定节点的新名称：";
+
+    $gDNC_targetField =
+        `textField -width 400 -text ""`;
+
+    separator -height 8;
+
+    rowLayout
+        -numberOfColumns 2
+        -columnWidth2 200 200;
+
+        button
+            -label "画贴图"
+            -command "DNC_execute();";
+
+        button
+            -label "取消"
+            -command "deleteUI DNC_window;";
+
+    setParent ..;
+    setParent ..;
+
+    showWindow DNC_window;
+}
+
+
+//==================================================
+// 4. 启动
+//==================================================
+
+DNC_showUI();
